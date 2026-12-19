@@ -1,0 +1,427 @@
+DROP SCHEMA IF EXISTS audit CASCADE;
+DROP SCHEMA IF EXISTS edu CASCADE;
+
+CREATE SCHEMA edu;
+CREATE SCHEMA audit;
+
+CREATE TABLE edu.teachers (
+    teacher_id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name varchar(100) NOT NULL UNIQUE,
+    phone varchar(20),
+    email varchar(100),
+    address varchar(200)
+);
+
+CREATE TABLE edu.subjects (
+    subject_id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name varchar(100) NOT NULL UNIQUE
+);
+
+CREATE TABLE edu.teacher_subjects (
+    teacher_id integer NOT NULL REFERENCES edu.teachers(teacher_id) ON DELETE CASCADE,
+    subject_id integer NOT NULL REFERENCES edu.subjects(subject_id) ON DELETE CASCADE,
+    is_main boolean NOT NULL DEFAULT false,
+    PRIMARY KEY (teacher_id, subject_id)
+);
+
+CREATE TABLE edu.students (
+    student_id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name varchar(100) NOT NULL,
+    phone varchar(20),
+    email varchar(100),
+    address varchar(200)
+);
+
+CREATE TABLE edu.lessons (
+    lesson_id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    teacher_id integer NOT NULL,
+    subject_id integer NOT NULL,
+    name varchar(100) NOT NULL,
+    lesson_date date NOT NULL,
+    start_time time NOT NULL,
+    end_time time NOT NULL,
+    status varchar(50) NOT NULL DEFAULT 'planned',
+    format varchar(20) NOT NULL DEFAULT 'offline',
+    link varchar(200),
+    place varchar(100),
+    room integer,
+    comment text,
+    CONSTRAINT fk_lessons_teacher_subject
+        FOREIGN KEY (teacher_id, subject_id)
+        REFERENCES edu.teacher_subjects(teacher_id, subject_id),
+    CONSTRAINT chk_lessons_time CHECK (end_time > start_time)
+);
+
+CREATE TABLE edu.subscriptions (
+    subscription_id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    student_id integer NOT NULL REFERENCES edu.students(student_id) ON DELETE CASCADE,
+    start_date date NOT NULL,
+    end_date date NOT NULL,
+    lessons_left integer NOT NULL DEFAULT 0 CHECK (lessons_left >= 0)
+);
+
+CREATE TABLE edu.payments (
+    payment_id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    subscription_id integer NOT NULL REFERENCES edu.subscriptions(subscription_id) ON DELETE CASCADE,
+    payment_date timestamp NOT NULL DEFAULT now(),
+    amount numeric(10,2) NOT NULL CHECK (amount >= 0),
+    method varchar(20) NOT NULL,
+    status varchar(20) NOT NULL
+);
+
+CREATE TABLE edu.registrations (
+    lesson_id integer NOT NULL REFERENCES edu.lessons(lesson_id) ON DELETE CASCADE,
+    payment_id integer NOT NULL REFERENCES edu.payments(payment_id) ON DELETE CASCADE,
+    attended boolean NOT NULL DEFAULT false,
+    charged_amount numeric(10,2) NOT NULL DEFAULT 0 CHECK (charged_amount >= 0),
+    PRIMARY KEY (lesson_id, payment_id)
+);
+
+INSERT INTO edu.subjects (name) VALUES
+    ('Математика'), ('Физика'), ('Информатика');
+
+INSERT INTO edu.teachers (name, phone, email, address) VALUES
+    ('Александра', '+7 866 555-35-35', 'alex@gmail.com', 'ул. Ленина, 1'),
+    ('Иван',       '+7 999 111-22-33', 'ivan@gmail.com', 'ул. Мира, 10'),
+    ('Мария',      '+7 999 222-33-44', 'maria@gmail.com', 'ул. Садовая, 3');
+
+INSERT INTO edu.teacher_subjects (teacher_id, subject_id, is_main)
+SELECT t.teacher_id, s.subject_id, v.is_main
+FROM (VALUES
+    ('Александра', 'Математика',  true),
+    ('Александра', 'Физика',      false),
+    ('Иван',       'Информатика', true),
+    ('Мария',      'Математика',  false)
+) AS v(tname, sname, is_main)
+JOIN edu.teachers t ON t.name = v.tname
+JOIN edu.subjects s ON s.name = v.sname;
+
+INSERT INTO edu.students (name, phone, email, address) VALUES
+    ('Студент 1', '+7 900 000-00-01', 's1@mail.ru', 'ул. Студенческая, 1'),
+    ('Студент 2', '+7 900 000-00-02', 's2@mail.ru', 'ул. Студенческая, 2');
+
+INSERT INTO edu.subscriptions (student_id, start_date, end_date, lessons_left)
+SELECT student_id, DATE '2026-12-01', DATE '2027-01-01', 5
+FROM edu.students
+WHERE name = 'Студент 1';
+
+INSERT INTO edu.lessons (
+    teacher_id, subject_id, name, lesson_date,
+    start_time, end_time, status, format, place, room
+)
+SELECT
+    t.teacher_id, s.subject_id, 'Вводный урок', DATE '2026-12-20',
+    TIME '10:00', TIME '11:00', 'planned', 'offline', 'Кабинет', 101
+FROM edu.teachers t
+JOIN edu.teacher_subjects ts ON ts.teacher_id = t.teacher_id
+JOIN edu.subjects s ON s.subject_id = ts.subject_id
+WHERE t.name = 'Александра' AND s.name = 'Математика';
+
+--
+
+CREATE TABLE audit.audit_runs (
+    run_id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    schema_name text NOT NULL,
+    table_filter text,
+    run_time timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+CREATE TABLE audit.audit_columns (
+    run_id integer NOT NULL REFERENCES audit.audit_runs(run_id) ON DELETE CASCADE,
+    schema_name text NOT NULL,
+    table_name text NOT NULL,
+    column_name text NOT NULL,
+    data_type text NOT NULL,
+    is_nullable boolean NOT NULL,
+    row_count bigint NOT NULL,
+    null_count bigint NOT NULL,
+    distinct_count bigint NOT NULL,
+    PRIMARY KEY (run_id, schema_name, table_name, column_name)
+);
+
+--
+
+CREATE OR REPLACE PROCEDURE audit.run_audit(
+    p_schema text,
+    p_table text DEFAULT NULL
+)
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_run_id integer;
+    v_table record;
+    v_col record;
+    v_row_count bigint;
+    v_null_count bigint;
+    v_distinct_count bigint;
+BEGIN
+    INSERT INTO audit.audit_runs (schema_name, table_filter)
+    VALUES (p_schema, p_table)
+    RETURNING run_id INTO v_run_id;
+
+    FOR v_table IN
+        SELECT table_name
+        FROM information_schema.tables
+        WHERE table_schema = p_schema
+          AND table_type = 'BASE TABLE'
+          AND (p_table IS NULL OR table_name = p_table)
+        ORDER BY table_name
+    LOOP
+        EXECUTE format(
+            'SELECT count(*) FROM %I.%I',
+            p_schema, v_table.table_name
+        )
+        INTO v_row_count;
+
+        FOR v_col IN
+            SELECT
+                c.column_name,
+                format_type(a.atttypid, a.atttypmod) AS data_type,
+                (c.is_nullable = 'YES') AS is_nullable
+            FROM information_schema.columns c
+            JOIN pg_catalog.pg_namespace n
+              ON n.nspname = c.table_schema
+            JOIN pg_catalog.pg_class cls
+              ON cls.relnamespace = n.oid
+             AND cls.relname = c.table_name
+            JOIN pg_catalog.pg_attribute a
+              ON a.attrelid = cls.oid
+             AND a.attname = c.column_name
+            WHERE c.table_schema = p_schema
+              AND c.table_name = v_table.table_name
+              AND a.attnum > 0
+              AND NOT a.attisdropped
+            ORDER BY c.ordinal_position
+        LOOP
+            EXECUTE format(
+                'SELECT count(*) FILTER (WHERE %I IS NULL), count(DISTINCT %I) FROM %I.%I',
+                v_col.column_name,
+                v_col.column_name,
+                p_schema,
+                v_table.table_name
+            )
+            INTO v_null_count, v_distinct_count;
+
+            INSERT INTO audit.audit_columns (
+                run_id, schema_name, table_name, column_name,
+                data_type, is_nullable, row_count, null_count, distinct_count
+            )
+            VALUES (
+                v_run_id, p_schema, v_table.table_name, v_col.column_name,
+                v_col.data_type, v_col.is_nullable,
+                v_row_count, v_null_count, v_distinct_count
+            );
+        END LOOP;
+    END LOOP;
+END;
+$$;
+
+--
+
+CREATE OR REPLACE FUNCTION audit.report(
+    p_run_id integer,
+    p_table text DEFAULT NULL,
+    p_all_columns boolean DEFAULT true
+)
+RETURNS TABLE (
+    schema_name text,
+    table_name text,
+    column_name text,
+    in_current boolean,
+    in_previous boolean,
+    current_run_time timestamptz,
+    current_data_type text,
+    current_is_nullable boolean,
+    current_row_count bigint,
+    current_null_count bigint,
+    current_distinct_count bigint,
+    previous_run_id integer,
+    previous_run_time timestamptz,
+    previous_data_type text,
+    previous_is_nullable boolean,
+    previous_row_count bigint,
+    previous_null_count bigint,
+    previous_distinct_count bigint,
+    last_seen_run_id integer,
+    last_seen_run_time timestamptz,
+    last_data_type text,
+    last_is_nullable boolean,
+    last_row_count bigint,
+    last_null_count bigint,
+    last_distinct_count bigint
+)
+LANGUAGE sql
+AS $$
+WITH cur_run AS (
+    SELECT * FROM audit.audit_runs WHERE run_id = p_run_id
+),
+prev_run AS (
+    SELECT r.*
+    FROM audit.audit_runs r
+    JOIN cur_run c ON r.schema_name = c.schema_name
+    WHERE r.run_id < c.run_id
+    ORDER BY r.run_id DESC
+    LIMIT 1
+),
+keys AS (
+    SELECT ac.schema_name, ac.table_name, ac.column_name
+    FROM audit.audit_columns ac
+    JOIN cur_run c ON ac.run_id = c.run_id
+    WHERE p_table IS NULL OR ac.table_name = p_table
+
+    UNION
+
+    SELECT ac.schema_name, ac.table_name, ac.column_name
+    FROM audit.audit_columns ac
+    JOIN prev_run p ON ac.run_id = p.run_id
+    WHERE p_table IS NULL OR ac.table_name = p_table
+
+    UNION
+
+    SELECT ac.schema_name, ac.table_name, ac.column_name
+    FROM audit.audit_columns ac
+    JOIN cur_run c ON ac.schema_name = c.schema_name
+    WHERE p_all_columns
+      AND ac.run_id <= c.run_id
+      AND (p_table IS NULL OR ac.table_name = p_table)
+),
+curr_ac AS (
+    SELECT ac.*
+    FROM audit.audit_columns ac
+    JOIN cur_run c ON ac.run_id = c.run_id
+),
+prev_ac AS (
+    SELECT ac.*
+    FROM audit.audit_columns ac
+    JOIN prev_run p ON ac.run_id = p.run_id
+),
+last_seen AS (
+    SELECT DISTINCT ON (ac.schema_name, ac.table_name, ac.column_name) ac.*
+    FROM audit.audit_columns ac
+    JOIN cur_run c ON ac.schema_name = c.schema_name
+    WHERE ac.run_id <= c.run_id
+      AND (p_table IS NULL OR ac.table_name = p_table)
+    ORDER BY ac.schema_name, ac.table_name, ac.column_name, ac.run_id DESC
+)
+SELECT
+    k.schema_name,
+    k.table_name,
+    k.column_name,
+    (curr_ac.run_id IS NOT NULL) AS in_current,
+    (prev_ac.run_id IS NOT NULL) AS in_previous,
+    c.run_time AS current_run_time,
+    curr_ac.data_type AS current_data_type,
+    curr_ac.is_nullable AS current_is_nullable,
+    curr_ac.row_count AS current_row_count,
+    curr_ac.null_count AS current_null_count,
+    curr_ac.distinct_count AS current_distinct_count,
+    pr.run_id AS previous_run_id,
+    pr.run_time AS previous_run_time,
+    prev_ac.data_type AS previous_data_type,
+    prev_ac.is_nullable AS previous_is_nullable,
+    prev_ac.row_count AS previous_row_count,
+    prev_ac.null_count AS previous_null_count,
+    prev_ac.distinct_count AS previous_distinct_count,
+    ls.run_id AS last_seen_run_id,
+    lr.run_time AS last_seen_run_time,
+    ls.data_type AS last_data_type,
+    ls.is_nullable AS last_is_nullable,
+    ls.row_count AS last_row_count,
+    ls.null_count AS last_null_count,
+    ls.distinct_count AS last_distinct_count
+FROM keys k
+CROSS JOIN cur_run c
+LEFT JOIN curr_ac
+  ON curr_ac.schema_name = k.schema_name
+ AND curr_ac.table_name = k.table_name
+ AND curr_ac.column_name = k.column_name
+LEFT JOIN prev_ac
+  ON prev_ac.schema_name = k.schema_name
+ AND prev_ac.table_name = k.table_name
+ AND prev_ac.column_name = k.column_name
+LEFT JOIN prev_run pr ON true
+LEFT JOIN last_seen ls
+  ON ls.schema_name = k.schema_name
+ AND ls.table_name = k.table_name
+ AND ls.column_name = k.column_name
+LEFT JOIN audit.audit_runs lr ON lr.run_id = ls.run_id
+WHERE p_table IS NULL OR k.table_name = p_table
+ORDER BY k.table_name, k.column_name;
+$$;
+
+CREATE OR REPLACE FUNCTION audit.report_latest(
+    p_schema text,
+    p_table text DEFAULT NULL,
+    p_all_columns boolean DEFAULT true
+)
+RETURNS TABLE (
+    schema_name text,
+    table_name text,
+    column_name text,
+    in_current boolean,
+    in_previous boolean,
+    current_run_time timestamptz,
+    current_data_type text,
+    current_is_nullable boolean,
+    current_row_count bigint,
+    current_null_count bigint,
+    current_distinct_count bigint,
+    previous_run_id integer,
+    previous_run_time timestamptz,
+    previous_data_type text,
+    previous_is_nullable boolean,
+    previous_row_count bigint,
+    previous_null_count bigint,
+    previous_distinct_count bigint,
+    last_seen_run_id integer,
+    last_seen_run_time timestamptz,
+    last_data_type text,
+    last_is_nullable boolean,
+    last_row_count bigint,
+    last_null_count bigint,
+    last_distinct_count bigint
+)
+LANGUAGE sql
+AS $$
+SELECT *
+FROM audit.report(
+    (
+        SELECT run_id
+        FROM audit.audit_runs
+        WHERE schema_name = p_schema
+        ORDER BY run_id DESC
+        LIMIT 1
+    ),
+    p_table,
+    p_all_columns
+);
+$$;
+
+--
+
+CALL audit.run_audit('edu');
+
+SELECT *
+FROM audit.report_latest('edu', NULL, true);
+
+--
+
+ALTER TABLE edu.teachers ADD COLUMN note text;
+ALTER TABLE edu.teachers DROP COLUMN address;
+
+CALL audit.run_audit('edu');
+
+SELECT *
+FROM audit.report_latest('edu', 'teachers', true);
+
+--
+
+CALL audit.run_audit('edu', 'teacher_subjects');
+
+SELECT *
+FROM audit.report_latest('edu', 'teacher_subjects', true);
+
+--
+
+SELECT *
+FROM audit.report_latest('edu', 'teachers', true);
